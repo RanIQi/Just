@@ -1,0 +1,58 @@
+name: convert-wrinkle
+on: workflow_dispatch
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install safetensors==0.4.5 huggingface_hub==0.26.2 onnx==1.17.0 onnxruntime==1.20.1 "numpy<2"
+      - run: git clone --depth 1 https://github.com/rmsandu/FFHQ-detect-face-wrinkles.git src
+      - run: |
+          cat > convert.py <<'EOF'
+          import hashlib, importlib, inspect, pathlib, sys
+          import numpy as np, torch, onnxruntime as ort
+          from huggingface_hub import hf_hub_download
+          from safetensors.torch import load_file
+
+          path = hf_hub_download("rmsandu/ffhq-wrinkle-unet", "wrinkle_model.safetensors")
+          digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+          assert digest == "a28cc882be83fe7cf34d4c29a1236ecb6673bd8c423adab78872eb51c966e886", digest
+
+          f = next(p for p in pathlib.Path("src").rglob("*.py")
+                   if "class UNet(" in p.read_text(errors="ignore"))
+          parts = [f.stem]
+          d = f.parent
+          while (d / "__init__.py").exists():
+              parts.insert(0, d.name)
+              d = d.parent
+          sys.path[:0] = [str(d), "src"]
+          UNet = importlib.import_module(".".join(parts)).UNet
+
+          state = load_file(path)
+          kw = dict(n_channels=3, n_classes=1, bilinear=False, pretrained=False,
+                    freeze_encoder=True,
+                    use_attention=any(k.startswith("att1.") for k in state))
+          ok = inspect.signature(UNet).parameters
+          model = UNet(**{k: v for k, v in kw.items() if k in ok})
+          model.load_state_dict(state, strict=True)
+          model.eval()
+
+          x = torch.randn(1, 3, 512, 512)
+          torch.onnx.export(model, x, "wrinkle.onnx", opset_version=17,
+                            input_names=["input"], output_names=["logits"])
+          with torch.inference_mode():
+              a = model(x).numpy()
+          s = ort.InferenceSession("wrinkle.onnx", providers=["CPUExecutionProvider"])
+          b = s.run(None, {"input": x.numpy()})[0]
+          diff = np.abs(a - b).max()
+          print("max diff:", diff)
+          assert diff < 1e-2
+          EOF
+          python convert.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wrinkle-onnx
+          path: wrinkle.onnx
